@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { supabase } from '../lib/supabase';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip,
   Legend, ResponsiveContainer, AreaChart, Area
@@ -8,20 +9,12 @@ import {
   AlertCircle, CheckCircle, Loader2
 } from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000';
-
 const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
 const MONTH_ID = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
 
-/* ─── Helpers ──────────────────────────────────────────────── */
-
-// Diperbaiki: Menggunakan Date() agar menyesuaikan dengan Timezone lokal
 function extractIsoDate(raw) {
   if (!raw) return '';
   const strRaw = String(raw);
-
-  // Jika mengandung waktu 'T' (contoh: "2026-03-31T17:00:00.000Z"),
-  // konversi ke objek Date agar dikembalikan ke timezone lokal (WIB, dsb)
   if (strRaw.includes('T')) {
     const d = new Date(strRaw);
     if (!isNaN(d.getTime())) {
@@ -31,18 +24,14 @@ function extractIsoDate(raw) {
       return `${yyyy}-${mm}-${dd}`;
     }
   }
-
-  // Jika formatnya sudah YYYY-MM-DD murni atau gagal parsing
   return strRaw.split('T')[0].slice(0, 10);
 }
 
-// Format "YYYY-MM-DD" => "01-Apr"
 function formatTanggal(iso) {
   const [, mm, dd] = iso.split('-');
   return `${dd}-${MONTH_ID[parseInt(mm, 10) - 1]}`;
 }
 
-// Format "YYYY-MM-DD" => "01 Apr 2026"
 function formatTanggalPanjang(iso) {
   const [yyyy, mm, dd] = iso.split('-');
   return `${dd} ${MONTH_ID[parseInt(mm, 10) - 1]} ${yyyy}`;
@@ -67,7 +56,6 @@ function getLatestHeight(rows, tanamanId) {
   return records[0]?.tinggi_cm ?? null;
 }
 
-/* ─── Toast ─────────────────────────────────────────────────── */
 function Toast({ message, type, onClose }) {
   useEffect(() => {
     const t = setTimeout(onClose, 3000);
@@ -86,7 +74,6 @@ function Toast({ message, type, onClose }) {
   );
 }
 
-/* ─── Main Component ─────────────────────────────────────────── */
 export default function Pertumbuhan() {
   const [tanamanList, setTanamanList] = useState([]);
   const [growthRows, setGrowthRows]   = useState([]);
@@ -106,24 +93,35 @@ export default function Pertumbuhan() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [resTanaman, resGrowth] = await Promise.all([
-        fetch(`${API_BASE}/api/tanaman`),
-        fetch(`${API_BASE}/api/pertumbuhan`),
-      ]);
-      if (!resTanaman.ok || !resGrowth.ok) throw new Error('Gagal fetch data');
+      // Fetch tanaman
+      const { data: tanaman, error: errTanaman } = await supabase
+        .from('tanaman')
+        .select('*')
+        .order('id', { ascending: true });
+      if (errTanaman) throw errTanaman;
 
-      const tanaman = await resTanaman.json();
-      const growth  = await resGrowth.json();
+      // Fetch pertumbuhan + join nama_tanaman
+      const { data: growth, error: errGrowth } = await supabase
+        .from('pertumbuhan')
+        .select('*, tanaman(nama_tanaman)')
+        .order('tanggal', { ascending: true });
+      if (errGrowth) throw errGrowth;
 
-      setTanamanList(tanaman);
-      setGrowthRows(growth);
-      setChartData(buildChartData(growth));
+      // Flatten join: tambah nama_tanaman langsung ke row
+      const growthFlat = (growth ?? []).map(r => ({
+        ...r,
+        nama_tanaman: r.tanaman?.nama_tanaman ?? `T${r.tanaman_id}`,
+      }));
 
-      if (tanaman.length > 0) {
+      setTanamanList(tanaman ?? []);
+      setGrowthRows(growthFlat);
+      setChartData(buildChartData(growthFlat));
+
+      if (tanaman && tanaman.length > 0) {
         setFormData(prev => prev.tanaman_id ? prev : { ...prev, tanaman_id: String(tanaman[0].id) });
       }
     } catch (err) {
-      showToast('Gagal memuat data: ' + err.message, 'error');
+      showToast('Gagal memuat data: ' + (err.message ?? err), 'error');
     } finally {
       setLoadingPage(false);
     }
@@ -141,25 +139,21 @@ export default function Pertumbuhan() {
     if (!formData.tanaman_id || !formData.tanggal || !formData.tinggi) return;
     setSaving(true);
     try {
-      const res = await fetch(`${API_BASE}/api/pertumbuhan`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const { error } = await supabase
+        .from('pertumbuhan')
+        .insert({
           tanaman_id: parseInt(formData.tanaman_id),
           tanggal:    formData.tanggal,
           tinggi_cm:  parseFloat(formData.tinggi),
           catatan:    formData.catatan || null,
-        }),
-      });
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error ?? 'Gagal menyimpan');
-      }
+        });
+      if (error) throw error;
+
       showToast('Data pertumbuhan berhasil disimpan!', 'success');
       setFormData(prev => ({ ...prev, tanggal: '', tinggi: '', catatan: '' }));
       await fetchAll();
     } catch (err) {
-      showToast(err.message, 'error');
+      showToast(err.message ?? 'Gagal menyimpan', 'error');
     } finally {
       setSaving(false);
     }
@@ -321,7 +315,6 @@ export default function Pertumbuhan() {
               </div>
             ) : (
               <>
-                {/* Grafik perbandingan */}
                 <div className="bg-white rounded-2xl border border-blue-100 overflow-hidden">
                   <div className="p-5 border-b border-slate-100 flex items-center justify-between bg-slate-50/50">
                     <h3 className="font-bold text-slate-800 flex items-center gap-2">
@@ -354,7 +347,6 @@ export default function Pertumbuhan() {
                   </div>
                 </div>
 
-                {/* Grafik individu */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {tanamanList.map((t, i) => {
                     const color = COLORS[i % COLORS.length];
@@ -406,7 +398,6 @@ export default function Pertumbuhan() {
                   })}
                 </div>
 
-                {/* Tabel riwayat */}
                 <div className="bg-white rounded-2xl border border-blue-100 overflow-hidden">
                   <div className="p-5 border-b border-slate-100">
                     <h3 className="font-bold text-slate-800">Riwayat pengukuran</h3>

@@ -1,15 +1,27 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Calendar, Database, Search, FileSpreadsheet, Loader2, AlertCircle, RefreshCw } from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import {
+  Calendar, Database, Search, FileSpreadsheet,
+  Loader2, AlertCircle, RefreshCw
+} from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000';
 const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
 
+/* Hitung status kondisi dari nilai sensor (tidak perlu kolom di DB) */
+function getStatus(suhu, kelembaban) {
+  if (suhu > 35)         return 'Panas';
+  if (suhu < 20)         return 'Dingin';
+  if (kelembaban > 80)   return 'Lembab';
+  if (kelembaban < 40)   return 'Butuh Air';
+  return 'Normal';
+}
+
 export default function DataLog() {
-  const [logs, setLogs]           = useState([]);
-  const [tanaman, setTanaman]     = useState([]);
-  const [loading, setLoading]     = useState(true);
-  const [error, setError]         = useState(null);
-  const [filterDate, setFilterDate] = useState('');
+  const [logs, setLogs]                   = useState([]);
+  const [tanaman, setTanaman]             = useState([]);
+  const [loading, setLoading]             = useState(true);
+  const [error, setError]                 = useState(null);
+  const [filterDate, setFilterDate]       = useState('');
   const [filterTanaman, setFilterTanaman] = useState('');
 
   /* ── Fetch ── */
@@ -17,23 +29,36 @@ export default function DataLog() {
     setLoading(true);
     setError(null);
     try {
-      const params = new URLSearchParams({ limit: 500 });
-      if (filterTanaman) params.set('tanaman_id', filterTanaman);
+      /* Fetch tanaman */
+      const { data: tanamanData, error: errTanaman } = await supabase
+        .from('tanaman')
+        .select('*')
+        .order('id', { ascending: true });
+      if (errTanaman) throw errTanaman;
 
-      const [resTanaman, resSensor] = await Promise.all([
-        fetch(`${API_BASE}/api/tanaman`),
-        fetch(`${API_BASE}/api/sensor?${params}`),
-      ]);
+      /* Fetch sensor_data + join nama_tanaman */
+      let query = supabase
+        .from('sensor_data')
+        .select('*, tanaman(nama_tanaman)')
+        .order('waktu', { ascending: false })
+        .limit(500);
 
-      if (!resTanaman.ok || !resSensor.ok) throw new Error('Gagal fetch data dari server');
+      if (filterTanaman) query = query.eq('tanaman_id', filterTanaman);
 
-      const tanamanData = await resTanaman.json();
-      const sensorData  = await resSensor.json();
+      const { data: sensorData, error: errSensor } = await query;
+      if (errSensor) throw errSensor;
 
-      setTanaman(tanamanData);
-      setLogs(sensorData);
+      /* Flatten join + hitung status_kondisi di frontend */
+      const logsFlat = (sensorData ?? []).map(r => ({
+        ...r,
+        nama_tanaman:   r.tanaman?.nama_tanaman ?? `T${r.tanaman_id}`,
+        status_kondisi: getStatus(r.suhu, r.kelembaban),
+      }));
+
+      setTanaman(tanamanData ?? []);
+      setLogs(logsFlat);
     } catch (err) {
-      setError(err.message);
+      setError(err.message ?? 'Terjadi kesalahan');
     } finally {
       setLoading(false);
     }
@@ -41,44 +66,41 @@ export default function DataLog() {
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
-  /* ── Filter tanggal (client-side, cepat) ── */
+  /* ── Filter tanggal (client-side) ── */
   const filteredLogs = filterDate
-    ? logs.filter(log => {
-        const logDate = new Date(log.waktu).toISOString().slice(0, 10);
-        return logDate === filterDate;
-      })
+    ? logs.filter(log => new Date(log.waktu).toISOString().slice(0, 10) === filterDate)
     : logs;
 
-  /* ── Helper ── */
-  const formatWaktu = (isoString) => {
-    const d = new Date(isoString);
-    return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  };
+  /* ── Helpers ── */
+  const formatWaktu = (iso) =>
+    new Date(iso).toLocaleTimeString('id-ID', {
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
 
-  const formatTanggal = (isoString) => {
-    const d = new Date(isoString);
-    return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
-  };
+  const formatTanggal = (iso) =>
+    new Date(iso).toLocaleDateString('id-ID', {
+      day: '2-digit', month: 'short', year: 'numeric',
+    });
 
   const suhuColor = (val) => {
-    if (val > 35)  return 'bg-red-100 text-red-700';
-    if (val > 30)  return 'bg-amber-100 text-amber-700';
+    if (val > 35) return 'bg-red-100 text-red-700';
+    if (val > 30) return 'bg-amber-100 text-amber-700';
     return 'text-slate-700';
   };
 
   const lembabColor = (val) => {
-    if (val < 40)  return 'bg-red-100 text-red-700';
-    if (val < 50)  return 'bg-amber-100 text-amber-700';
+    if (val < 40) return 'bg-red-100 text-red-700';
+    if (val < 50) return 'bg-amber-100 text-amber-700';
     return 'text-emerald-700';
   };
 
   const statusColor = (status) => {
     const map = {
-      Normal:      'bg-emerald-100 text-emerald-700',
-      Panas:       'bg-red-100 text-red-700',
-      Dingin:      'bg-blue-100 text-blue-700',
-      Lembab:      'bg-cyan-100 text-cyan-700',
-      'Butuh Air': 'bg-amber-100 text-amber-700',
+      Normal:       'bg-emerald-100 text-emerald-700',
+      Panas:        'bg-red-100 text-red-700',
+      Dingin:       'bg-blue-100 text-blue-700',
+      Lembab:       'bg-cyan-100 text-cyan-700',
+      'Butuh Air':  'bg-amber-100 text-amber-700',
     };
     return map[status] ?? 'bg-slate-100 text-slate-600';
   };
@@ -95,7 +117,7 @@ export default function DataLog() {
       log.status_kondisi,
     ].join(','));
 
-    const csv = [headers.join(','), ...rows].join('\n');
+    const csv  = [headers.join(','), ...rows].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url  = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -110,6 +132,7 @@ export default function DataLog() {
   /* ── Render ── */
   return (
     <div className="min-h-screen bg-slate-50 p-4 md:p-8">
+
       {/* Header */}
       <div className="mb-8">
         <h2 className="text-3xl font-extrabold text-blue-900">
@@ -214,12 +237,14 @@ export default function DataLog() {
               <tbody className="text-slate-700">
                 {filteredLogs.length > 0 ? (
                   filteredLogs.map((log, index) => {
-                    const tIdx = tanaman.findIndex(t => t.id === log.tanaman_id);
+                    const tIdx    = tanaman.findIndex(t => t.id === log.tanaman_id);
                     const dotColor = COLORS[tIdx % COLORS.length] ?? '#94a3b8';
                     return (
                       <tr
                         key={log.id}
-                        className={`border-b border-slate-50 hover:bg-blue-50/40 transition-colors ${index % 2 === 0 ? 'bg-white' : 'bg-slate-50/30'}`}
+                        className={`border-b border-slate-50 hover:bg-blue-50/40 transition-colors ${
+                          index % 2 === 0 ? 'bg-white' : 'bg-slate-50/30'
+                        }`}
                       >
                         <td className="p-4 font-medium text-slate-900 whitespace-nowrap">
                           {formatTanggal(log.waktu)}
@@ -229,7 +254,10 @@ export default function DataLog() {
                         </td>
                         <td className="p-4 whitespace-nowrap">
                           <span className="flex items-center gap-2">
-                            <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: dotColor }} />
+                            <span
+                              className="w-2 h-2 rounded-full flex-shrink-0"
+                              style={{ backgroundColor: dotColor }}
+                            />
                             <span className="font-medium">{log.nama_tanaman}</span>
                           </span>
                         </td>

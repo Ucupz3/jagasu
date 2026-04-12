@@ -1,50 +1,22 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { supabase } from '../lib/supabase';
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid,
   Tooltip, Legend, ResponsiveContainer
 } from 'recharts';
-import { Thermometer, Droplets, CheckCircle, AlertCircle, RefreshCw, Wifi, WifiOff } from 'lucide-react';
+import {
+  Thermometer, Droplets, CheckCircle, AlertCircle,
+  RefreshCw, Wifi, WifiOff
+} from 'lucide-react';
 
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:5000';
-
-function useAPI(url, interval = 10000, onSuccess) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  const onSuccessRef = React.useRef(onSuccess);
-  onSuccessRef.current = onSuccess;
-
-  const fetchData = useCallback(async () => {
-    try {
-      const res = await fetch(`${API_BASE}${url}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      setData(json);
-      setError(null);
-      onSuccessRef.current?.();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [url]);
-
-  useEffect(() => {
-    fetchData();
-    const id = setInterval(fetchData, interval);
-    return () => clearInterval(id);
-  }, [fetchData, interval]);
-
-  return { data, loading, error, refetch: fetchData };
-}
+const CHART_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
 
 function StatusBadge({ status }) {
   const map = {
-    Normal: { label: 'Sehat', color: 'text-emerald-700 bg-emerald-50 border-emerald-200', icon: <CheckCircle size={14} /> },
-    Panas:  { label: 'Panas',  color: 'text-red-700 bg-red-50 border-red-200',         icon: <AlertCircle size={14} /> },
-    Lembab: { label: 'Lembab', color: 'text-amber-700 bg-amber-50 border-amber-200',   icon: <AlertCircle size={14} /> },
-    'Butuh Air': { label: 'Butuh Air', color: 'text-orange-700 bg-orange-50 border-orange-200', icon: <AlertCircle size={14} /> },
+    Normal:      { label: 'Sehat',     color: 'text-emerald-700 bg-emerald-50 border-emerald-200', icon: <CheckCircle size={14} /> },
+    Panas:       { label: 'Panas',     color: 'text-red-700 bg-red-50 border-red-200',             icon: <AlertCircle size={14} /> },
+    Lembab:      { label: 'Lembab',    color: 'text-amber-700 bg-amber-50 border-amber-200',       icon: <AlertCircle size={14} /> },
+    'Butuh Air': { label: 'Butuh Air', color: 'text-orange-700 bg-orange-50 border-orange-200',    icon: <AlertCircle size={14} /> },
   };
   const s = map[status] ?? map['Normal'];
   return (
@@ -67,9 +39,7 @@ function PlantCard({ tanaman, sensorLatest }) {
       </div>
       <div className="p-5 grid grid-cols-2 gap-4">
         <div className="flex items-center gap-3 bg-blue-50 p-4 rounded-xl">
-          <div className="bg-blue-600 p-2.5 rounded-lg text-white">
-            <Thermometer size={20} />
-          </div>
+          <div className="bg-blue-600 p-2.5 rounded-lg text-white"><Thermometer size={20} /></div>
           <div>
             <p className="text-xs text-blue-800 font-semibold uppercase tracking-wide">Suhu</p>
             <p className="text-2xl font-bold text-slate-800">
@@ -78,9 +48,7 @@ function PlantCard({ tanaman, sensorLatest }) {
           </div>
         </div>
         <div className="flex items-center gap-3 bg-emerald-50 p-4 rounded-xl">
-          <div className="bg-emerald-500 p-2.5 rounded-lg text-white">
-            <Droplets size={20} />
-          </div>
+          <div className="bg-emerald-500 p-2.5 rounded-lg text-white"><Droplets size={20} /></div>
           <div>
             <p className="text-xs text-emerald-800 font-semibold uppercase tracking-wide">Lembab</p>
             <p className="text-2xl font-bold text-slate-800">
@@ -104,50 +72,92 @@ function buildChartData(sensorAll, tanamanList) {
     const key = new Date(s.waktu).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
     if (!grouped[key]) grouped[key] = { waktu: key };
     const tanaman = tanamanList.find(t => t.id === s.tanaman_id);
-    const label = tanaman?.nama_tanaman ?? `T${s.tanaman_id}`;
-    grouped[key][`suhu_${label}`] = parseFloat(s.suhu);
+    const label   = tanaman?.nama_tanaman ?? `T${s.tanaman_id}`;
+    grouped[key][`suhu_${label}`]   = parseFloat(s.suhu);
     grouped[key][`lembab_${label}`] = parseFloat(s.kelembaban);
   });
   return Object.values(grouped).slice(-12);
 }
 
-const CHART_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
-
 export default function Dashboard() {
-  const [lastUpdate, setLastUpdate] = useState(null);
-  const { data: tanamanList, loading: ltanaman } = useAPI('/api/tanaman');
-  const { data: sensorAll, loading: lsensor, error: serr, refetch } = useAPI(
-    '/api/sensor',
-    8000,
-    () => setLastUpdate(new Date())
-  );
+  const [tanamanList, setTanamanList] = useState([]);
+  const [sensorAll,   setSensorAll]   = useState([]);
+  const [loading,     setLoading]     = useState(true);
+  const [error,       setError]       = useState(null);
+  const [lastUpdate,  setLastUpdate]  = useState(null);
 
-  const loading = ltanaman || lsensor;
+  const fetchAll = useCallback(async () => {
+    try {
+      // ✅ Pakai tabel 'tanaman'
+      const { data: tanaman, error: errTanaman } = await supabase
+        .from('tanaman')
+        .select('*')
+        .order('id', { ascending: true });
+      if (errTanaman) throw errTanaman;
 
-  const sensorLatest = tanamanList?.map(t => {
-    const records = sensorAll?.filter(s => s.tanaman_id === t.id) ?? [];
-    return records[0] ?? null;
-  }).filter(Boolean);
+      // ✅ Pakai tabel 'sensor_data' (bukan 'sensor')
+      const { data: sensor, error: errSensor } = await supabase
+        .from('sensor_data')
+        .select('*')
+        .order('waktu', { ascending: false })
+        .limit(100);
+      if (errSensor) throw errSensor;
 
-  const chartData = tanamanList && sensorAll ? buildChartData(sensorAll, tanamanList) : [];
+      setTanamanList(tanaman ?? []);
+      setSensorAll(sensor ?? []);
+      setError(null);
+      setLastUpdate(new Date());
+    } catch (err) {
+      setError(err?.message ?? 'Terjadi kesalahan');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAll();
+    const id = setInterval(fetchAll, 8000);
+    return () => clearInterval(id);
+  }, [fetchAll]);
+
+  // ✅ Realtime pakai tabel 'sensor_data'
+  useEffect(() => {
+    const channel = supabase
+      .channel('sensor-realtime')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'sensor_data' },
+        () => fetchAll()
+      )
+      .subscribe();
+    return () => supabase.removeChannel(channel);
+  }, [fetchAll]);
+
+  const sensorLatest = tanamanList
+    .map(t => sensorAll.find(s => s.tanaman_id === t.id) ?? null)
+    .filter(Boolean);
+
+  const chartData = buildChartData([...sensorAll].reverse(), tanamanList);
 
   return (
     <div className="min-h-screen bg-slate-50 p-4 md:p-8">
+
       {/* Header */}
       <div className="mb-8 flex items-start justify-between">
         <div>
           <h1 className="text-3xl font-extrabold text-blue-900">
-            JAGASU <span className="text-emerald-500 text-lg font-medium ml-2">| Monitoring Sistem</span>
+            JAGASU{' '}
+            <span className="text-emerald-500 text-lg font-medium ml-2">| Monitoring Sistem</span>
           </h1>
-          <p className="text-slate-500 text-sm mt-1">Pantau kesehatan tanaman secara real-time.</p>
+          <p className="text-slate-500">Pantau kesehatan tanaman secara real-time.</p>
         </div>
         <div className="flex items-center gap-3">
-          {serr
-            ? <span className="flex items-center gap-1.5 text-red-600 text-xs font-medium"><WifiOff size={14}/> Offline</span>
-            : <span className="flex items-center gap-1.5 text-emerald-600 text-xs font-medium"><Wifi size={14}/> Live</span>
+          {error
+            ? <span className="flex items-center gap-1.5 text-red-600 text-xs font-medium"><WifiOff size={14} /> Offline</span>
+            : <span className="flex items-center gap-1.5 text-emerald-600 text-xs font-medium"><Wifi size={14} /> Live</span>
           }
           <button
-            onClick={refetch}
+            onClick={fetchAll}
             className="flex items-center gap-1.5 text-sm text-slate-600 hover:text-blue-900 border border-slate-200 rounded-lg px-3 py-1.5 bg-white hover:bg-blue-50 transition-colors"
           >
             <RefreshCw size={14} /> Refresh
@@ -156,17 +166,17 @@ export default function Dashboard() {
       </div>
 
       {/* Error banner */}
-      {serr && (
+      {error && (
         <div className="mb-6 bg-red-50 border border-red-200 rounded-xl px-5 py-3 text-red-700 text-sm flex items-center gap-2">
           <AlertCircle size={16} />
-          Gagal terhubung ke backend: <code className="font-mono">{serr}</code>. Pastikan server berjalan di <code className="font-mono">{API_BASE}</code>.
+          Gagal terhubung ke Supabase:&nbsp;<code className="font-mono">{error}</code>
         </div>
       )}
 
       {/* Loading skeleton */}
       {loading && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
-          {[0,1].map(i => (
+          {[0, 1].map(i => (
             <div key={i} className="bg-white rounded-2xl border border-blue-100 overflow-hidden animate-pulse">
               <div className="bg-slate-200 h-16" />
               <div className="p-5 grid grid-cols-2 gap-4">
@@ -179,23 +189,23 @@ export default function Dashboard() {
       )}
 
       {/* Plant cards */}
-      {!loading && tanamanList && (
+      {!loading && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
           {tanamanList.map(t => (
             <PlantCard key={t.id} tanaman={t} sensorLatest={sensorLatest} />
           ))}
           {tanamanList.length === 0 && (
             <div className="col-span-2 text-center text-slate-400 py-12">
-              Belum ada tanaman. Tambahkan lewat <code className="font-mono">POST /api/tanaman</code>.
+              Belum ada tanaman. Tambahkan data ke tabel{' '}
+              <code className="font-mono">tanaman</code> di Supabase.
             </div>
           )}
         </div>
       )}
 
       {/* Charts */}
-      {!loading && chartData.length > 0 && tanamanList && (
+      {!loading && chartData.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Suhu */}
           <div className="bg-white rounded-2xl border border-blue-100 overflow-hidden">
             <div className="p-5 border-b border-slate-100 flex items-center justify-between">
               <h3 className="font-bold text-blue-900">Analisis suhu harian</h3>
@@ -210,24 +220,14 @@ export default function Dashboard() {
                   <Tooltip contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 20px rgba(0,0,0,0.1)' }} />
                   <Legend iconType="circle" />
                   {tanamanList.map((t, i) => (
-                    <Line
-                      key={t.id}
-                      type="monotone"
-                      dataKey={`suhu_${t.nama_tanaman}`}
-                      name={t.nama_tanaman}
-                      stroke={CHART_COLORS[i % CHART_COLORS.length]}
-                      strokeWidth={3}
-                      dot={{ r: 3 }}
-                      activeDot={{ r: 7 }}
-                      connectNulls
-                    />
+                    <Line key={t.id} type="monotone" dataKey={`suhu_${t.nama_tanaman}`} name={t.nama_tanaman}
+                      stroke={CHART_COLORS[i % CHART_COLORS.length]} strokeWidth={3} dot={{ r: 3 }} activeDot={{ r: 7 }} connectNulls />
                   ))}
                 </LineChart>
               </ResponsiveContainer>
             </div>
           </div>
 
-          {/* Kelembaban */}
           <div className="bg-white rounded-2xl border border-blue-100 overflow-hidden">
             <div className="p-5 border-b border-slate-100 flex items-center justify-between">
               <h3 className="font-bold text-blue-900">Level kelembaban</h3>
@@ -242,16 +242,8 @@ export default function Dashboard() {
                   <Tooltip contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 20px rgba(0,0,0,0.1)' }} />
                   <Legend iconType="circle" />
                   {tanamanList.map((t, i) => (
-                    <Line
-                      key={t.id}
-                      type="monotone"
-                      dataKey={`lembab_${t.nama_tanaman}`}
-                      name={t.nama_tanaman}
-                      stroke={CHART_COLORS[i % CHART_COLORS.length]}
-                      strokeWidth={3}
-                      dot={{ r: 3 }}
-                      connectNulls
-                    />
+                    <Line key={t.id} type="monotone" dataKey={`lembab_${t.nama_tanaman}`} name={t.nama_tanaman}
+                      stroke={CHART_COLORS[i % CHART_COLORS.length]} strokeWidth={3} dot={{ r: 3 }} connectNulls />
                   ))}
                 </LineChart>
               </ResponsiveContainer>
